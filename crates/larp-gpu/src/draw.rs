@@ -3291,9 +3291,9 @@ impl State {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.SetComputeRootSignature(&*p.root);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(&*p.root);
                 }
             }
         });
@@ -3301,12 +3301,12 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            unsafe { l.SetPipelineState(&*p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep(&*p.pso);
+            list.keep(&*p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();

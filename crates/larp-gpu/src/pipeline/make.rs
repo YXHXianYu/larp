@@ -1960,6 +1960,7 @@ fn worker_count() -> (usize, usize) {
     };
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
+        None if crate::nsight::capturing() => (1, 1),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");

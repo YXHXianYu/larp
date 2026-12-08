@@ -768,6 +768,12 @@ fn pipeline_in<T>(
         )
     });
     let Some(store) = store else { return Ok(pso) };
+    // Under Nsight Graphics, calling `GetCachedBlob()` mid-capture triggers
+    // `Unexpected API call mid-capture`; skip blob extraction while keeping
+    // on-disk blob reads and `unless_on_disk` skips intact.
+    if crate::nsight::capturing() {
+        return Ok(pso);
+    }
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);

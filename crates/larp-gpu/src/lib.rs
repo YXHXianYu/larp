@@ -24,6 +24,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod nsight;
 mod pix;
 mod made;
 mod heaps;

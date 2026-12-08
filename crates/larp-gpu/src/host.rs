@@ -1701,6 +1701,33 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    if crate::nsight::capturing() {
+        // Drop finished pooled short-lived command lists before dropping retired COM objects
+        // so Nsight Graphics never serializes an un-reset closed command list referencing an
+        // already-destroyed resource UID (`failed to lookup object from uid`).
+        let dead_small: Vec<SmallList> = {
+            let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.is_empty() {
+                Vec::new()
+            } else {
+                let (done, keep) = std::mem::take(&mut *pool).into_iter().partition(|(n, ..)| *n <= finished);
+                *pool = keep;
+                done
+            }
+        };
+        drop(dead_small);
+        let dead_copy: Vec<CopyList> = {
+            let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.is_empty() {
+                Vec::new()
+            } else {
+                let (done, keep) = std::mem::take(&mut *pool).into_iter().partition(|(n, ..)| *n <= finished);
+                *pool = keep;
+                done
+            }
+        };
+        drop(dead_copy);
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1737,7 +1764,8 @@ fn bury(finished: u64) {
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
+    if !crate::nsight::capturing()
+        && crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
@@ -1763,7 +1791,8 @@ fn bury(finished: u64) {
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if crate::perf_flags::opt_release_held()
+    if !crate::nsight::capturing()
+        && crate::perf_flags::opt_release_held()
         && bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
@@ -11987,6 +12016,53 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        if crate::nsight::capturing() {
+            // Reset this command list and any auxiliary lists to an empty closed state before
+            // dropping held COM objects so Nsight Graphics never serializes an un-reset list
+            // referencing already-destroyed object UIDs. On any open/close failure, retain the
+            // allocator lease and skip `self.clear()` so referenced COM objects stay alive.
+            let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reset_side = |side: usize, kind: &'static str, list: &ID3D12GraphicsCommandList| -> bool {
+                let res = reset_list_empty(
+                    || crate::allocators::open(crate::allocators::DIRECT, list),
+                    // SAFETY: `list` was just opened by `allocators::open`.
+                    || unsafe { list.Close() },
+                    |lease| lease.closed(),
+                );
+                match res {
+                    Ok(()) => {
+                        leases[side] = None;
+                        true
+                    }
+                    Err((open_lease, step, err)) => {
+                        if let Some(lease) = open_lease {
+                            leases[side] = Some(lease);
+                        }
+                        tracing::warn!(
+                            side = kind,
+                            step,
+                            error = %err,
+                            "Nsight Graphics: command list empty reset failed on release; retaining held COM references"
+                        );
+                        false
+                    }
+                }
+            };
+            let primary_ok = reset_side(LEASE_LIST, "primary", &self.list);
+            let prelude_ok = match self.prelude.get() {
+                Some(Some(p)) => reset_side(LEASE_PRELUDE, "prelude", p),
+                _ => true,
+            };
+            let behind_ok = match self.behind.get() {
+                Some(Some(b)) => reset_side(LEASE_BEHIND, "behind", b),
+                _ => true,
+            };
+            drop(leases);
+            if should_clear_after_nsight_reset([primary_ok, prelude_ok, behind_ok]) {
+                self.clear();
+            }
+            return;
+        }
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -19618,5 +19694,78 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+/// Resets one command list into an empty closed state for Nsight release safety.
+/// Calls `mark_closed` only after `close` succeeds; on `close` failure, returns the
+/// still-open allocator lease so the caller can retain it instead of freeing it.
+fn reset_list_empty<L, E>(
+    open: impl FnOnce() -> Result<L, E>,
+    close: impl FnOnce() -> Result<(), E>,
+    mark_closed: impl FnOnce(&L),
+) -> Result<(), (Option<L>, &'static str, E)> {
+    let lease = open().map_err(|e| (None, "open", e))?;
+    match close() {
+        Ok(()) => {
+            mark_closed(&lease);
+            Ok(())
+        }
+        Err(e) => Err((Some(lease), "close", e)),
+    }
+}
+
+/// Returns `true` only when every list (primary, prelude, behind) was reset and closed
+/// cleanly; any failure retains deferred COM holds so Nsight cannot observe dangling UIDs.
+fn should_clear_after_nsight_reset(results: [bool; 3]) -> bool {
+    results.into_iter().all(|ok| ok)
+}
+
+#[cfg(test)]
+mod nsight_release_tests {
+    use super::{reset_list_empty, should_clear_after_nsight_reset};
+
+    #[test]
+    fn successful_open_and_close_marks_closed_and_allows_clear() {
+        let mut closed_called = false;
+        let res = reset_list_empty(|| Ok::<_, &str>(42u32), || Ok(()), |&l| {
+            assert_eq!(l, 42);
+            closed_called = true;
+        });
+        assert!(res.is_ok());
+        assert!(closed_called);
+        assert!(should_clear_after_nsight_reset([true, true, true]));
+    }
+
+    #[test]
+    fn open_failure_skips_close_and_retains_holds() {
+        let mut close_called = false;
+        let mut closed_called = false;
+        let res = reset_list_empty(
+            || Err::<u32, _>("open-failed"),
+            || {
+                close_called = true;
+                Ok(())
+            },
+            |_| closed_called = true,
+        );
+        assert_eq!(res, Err((None, "open", "open-failed")));
+        assert!(!close_called);
+        assert!(!closed_called);
+        assert!(!should_clear_after_nsight_reset([false, true, true]));
+    }
+
+    #[test]
+    fn close_failure_does_not_mark_closed_and_returns_open_lease() {
+        let mut closed_called = false;
+        let res = reset_list_empty(
+            || Ok::<_, &str>(77u32),
+            || Err("close-failed"),
+            |_| closed_called = true,
+        );
+        assert_eq!(res, Err((Some(77u32), "close", "close-failed")));
+        assert!(!closed_called);
+        assert!(!should_clear_after_nsight_reset([true, false, true]));
+        assert!(!should_clear_after_nsight_reset([true, true, false]));
     }
 }

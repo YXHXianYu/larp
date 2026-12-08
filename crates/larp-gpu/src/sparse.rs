@@ -233,9 +233,14 @@ fn tier(device: &ID3D12Device) -> i32 {
         TIER.store(tier, Ordering::Relaxed);
         return tier;
     }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && larp_core::switch::on("LARP_RT_WHOLE") {
+    let rt_whole = match std::env::var_os("LARP_RT_WHOLE") {
+        Some(_) => larp_core::switch::on("LARP_RT_WHOLE"),
+        None => crate::nsight::capturing(),
+    };
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && rt_whole {
         tracing::info!(
             tier,
+            nsight = crate::nsight::capturing(),
             "LARP_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
              device has tiled resources"
         );

@@ -557,8 +557,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
-    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: crate::nsight::GuardedCom<ID3D12PipelineState>,
+    pub(crate) root: crate::nsight::GuardedCom<ID3D12RootSignature>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -834,7 +834,7 @@ impl HostPipeline {
             bound.push(stage);
         }
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-            Ok(root) => root,
+            Ok((root, blob)) => (crate::nsight::GuardedCom::new(root), blob),
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
@@ -857,7 +857,7 @@ impl HostPipeline {
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                pRootSignature: unsafe { std::mem::transmute_copy(&*root) },
                 CS: code(0),
                 ..Default::default()
             };
@@ -870,12 +870,15 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let _nsight = crate::nsight::pso_lock();
+                    unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    }
                 },
             );
             let pso = match made {
-                Ok(pso) => pso,
+                Ok(pso) => crate::nsight::GuardedCom::new(pso),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -883,7 +886,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&*pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -929,8 +932,8 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
-                Ok(pso) => pso,
+            let pso = match mesh_pipeline(&host.device, &*root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+                Ok(pso) => crate::nsight::GuardedCom::new(pso),
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
@@ -940,7 +943,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&*pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -974,7 +977,7 @@ impl HostPipeline {
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            pRootSignature: unsafe { std::mem::transmute_copy(&*root) },
             VS: code(0),
             PS: code(1),
             GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
@@ -1012,15 +1015,18 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &*root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let _nsight = crate::nsight::pso_lock();
+                    unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    }
                 },
             )
         };
@@ -1046,7 +1052,7 @@ impl HostPipeline {
                 if !with_gs {
                     rect_gs = None;
                 }
-                pso
+                crate::nsight::GuardedCom::new(pso)
             }
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => return None,
@@ -1057,7 +1063,7 @@ impl HostPipeline {
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name(&*pso, || format!("{shaders:?}"));
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1170,22 +1176,25 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
-        |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
-            Some(_) => {
-                let mut with = Cached {
-                    // SAFETY: subobjects of plain data and borrowed
-                    // pointers, copied bit for bit and never dropped.
-                    stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
-                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
-                };
-                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
-                    SizeInBytes: size_of::<Cached<S>>(),
-                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
-                };
-                // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+        |cached| {
+            let _nsight = crate::nsight::pso_lock();
+            match cached {
+                // SAFETY: the stream holds whole subobjects pointing at live data.
+                None => unsafe { device.CreatePipelineState(&desc) },
+                Some(_) => {
+                    let mut with = Cached {
+                        // SAFETY: subobjects of plain data and borrowed
+                        // pointers, copied bit for bit and never dropped.
+                        stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
+                        cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
+                    };
+                    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                        SizeInBytes: size_of::<Cached<S>>(),
+                        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+                    };
+                    // SAFETY: as above; the cached blob outlives the call.
+                    unsafe { device.CreatePipelineState(&desc) }
+                }
             }
         },
     )
@@ -1429,13 +1438,29 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
         return Ok(root.0.clone());
     }
     // Made outside the lock: the driver may take a while.
-    // SAFETY: `bytes` is a whole serialized root signature.
-    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    let made: ID3D12RootSignature = {
+        let _nsight = crate::nsight::pso_lock();
+        // SAFETY: `bytes` is a whole serialized root signature.
+        unsafe { device.CreateRootSignature(0, bytes)? }
+    };
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    // takes the one kept first (dropping any duplicate under `pso_lock`).
+    let mut dup = None;
+    let kept = match roots.entry(raw).or_default().entry(bytes.to_vec()) {
+        std::collections::hash_map::Entry::Occupied(e) => {
+            dup = Some(made);
+            e.into_mut()
+        }
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(SharedRoot(made)),
+    };
+    let out = kept.0.clone();
+    drop(roots);
+    if let Some(d) = dup {
+        let _nsight = crate::nsight::pso_lock();
+        drop(d);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
