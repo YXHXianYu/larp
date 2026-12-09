@@ -113,11 +113,12 @@ use crate::sparse::{Class, Span, Sparse};
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    let default_mb = if crate::nsight::capturing() { 128 } else { POOL_MB };
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
+        .unwrap_or(default_mb);
     mb << 20
 }
 
@@ -2028,6 +2029,9 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
+    /// Top level: title address of the CPU-written instance descriptions (used when
+    /// building `InstanceDescs` on the CPU under Nsight Graphics).
+    instances_title: Option<u64>,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -2230,6 +2234,40 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
+    // Under Nsight Graphics, keep BLASes uncompacted in their ref-counted `Slab`/`Lease`
+    // and alias `dest` to `source`'s `Structure` instead of issuing
+    // `CopyRaytracingAccelerationStructure(..., COMPACT)` into the title's shared arena block.
+    // This eliminates compaction deep-RTAS encoding errors and prevents arena slot reuse from
+    // invalidating BLASes still referenced by live TLASes.
+    if crate::nsight::capturing() {
+        let mut m = map();
+        let m = m.get_or_insert_with(BTreeMap::new);
+        if let Some(from) = m.get(&source)
+            && !from.top
+            && from.lease.is_some()
+        {
+            if dest != source {
+                let aliased = Structure {
+                    resource: from.resource.clone(),
+                    gpu: from.gpu,
+                    size: from.size,
+                    lease: from.lease.clone(),
+                    span: from.span.clone(),
+                    top: false,
+                    updatable: from.updatable,
+                    holds: from.holds.clone(),
+                    range: from.range.clone(),
+                    ranges: from.ranges.clone(),
+                    compactable: false,
+                    compacted: None,
+                    updated: None,
+                };
+                put(m, dest, aliased);
+            }
+            C[C_COPIES].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
@@ -2399,6 +2437,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
+        instances_title: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
@@ -2424,6 +2463,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
+        job.instances_title = Some(at);
         #[cfg(feature = "diagnostics")]
         {
             let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
@@ -3013,6 +3053,55 @@ mod indexed_table_tests {
     }
 }
 
+/// Rewrites title `D3D12_RAYTRACING_INSTANCE_DESC` records on the CPU with the same
+/// semantics as [`INSTANCES`], translating title BLAS addresses through `table` (sorted
+/// `(title_gpu, host_gpu)` pairs) and writing the matching copy-pool offsets into
+/// `out_copies`. Used under Nsight Graphics so the capture layer observes BLAS GPUVA
+/// writes in CPU-mapped upload memory and can relocate them on replay.
+fn rewrite_instance_descs(raw: &mut [[u32; 16]], table: &[u64], offsets: &[u32], out_copies: &mut [u32]) {
+    let entries = offsets.len().min(table.len() / 2);
+    for (d, copy_slot) in raw.iter_mut().zip(out_copies.iter_mut()) {
+        // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
+        d[13] &= 0x0FFF_FFFF;
+        let blas = u64::from(d[14]) | (u64::from(d[15]) << 32);
+        let mut copy = NONE;
+        if blas != 0 {
+            let (mut lo, mut hi) = (0usize, entries);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if table[2 * mid] < blas {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < entries && table[2 * lo] == blas {
+                let host_gpu = table[2 * lo + 1];
+                d[14] = host_gpu as u32;
+                d[15] = (host_gpu >> 32) as u32;
+                copy = offsets[lo];
+            } else {
+                d[12] &= 0x00FF_FFFF;
+                d[14] = 0;
+                d[15] = 0;
+            }
+        }
+        *copy_slot = copy;
+    }
+}
+
+/// Under Nsight BLAS lease isolation (`use_lease == true`), an in-place update whose
+/// isolated `Lease` had to be allocated at a new GPUVA (`mapped_gpu != Some(placed_gpu)`)
+/// must be demoted to a full build so `SourceAccelerationStructureData` never points at
+/// uninitialized memory. On normal runs (`use_lease == false`), `flags` is returned unchanged.
+fn demote_relocated_lease_update(use_lease: bool, flags: u32, mapped_gpu: Option<u64>, placed_gpu: u64) -> (u32, bool) {
+    if use_lease && flags & 0x20 != 0 && mapped_gpu != Some(placed_gpu) {
+        (flags & !0x20, true)
+    } else {
+        (flags, false)
+    }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3089,7 +3178,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    type InstanceTable = (u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
@@ -3102,6 +3191,47 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
+        if crate::nsight::capturing()
+            && let Some(title_at) = job.instances_title
+        {
+            let count = job.count as usize;
+            let byte_len = count * 64;
+            let mut raw = vec![[0u32; 16]; count];
+            // SAFETY: plain `[u32; 16]` buffer of `byte_len` bytes.
+            let raw_bytes = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), byte_len) };
+            if count > 0 && crate::host::read_title(title_at as *const u8, raw_bytes) {
+                let live = live();
+                let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+                let ranges = live.ranges.clone();
+                let Some((inst_gpu, inst_ptr)) = l.scratch(byte_len as u64) else { continue };
+                let Some((arr_buf, arr_off, _, arr_ptr)) = l.scratch_view((count * 4) as u64) else { continue };
+                // SAFETY: `arr_ptr` has `count * 4` writable bytes, 4-byte aligned (`l.scratch_view` aligns to 256).
+                let out_copies = unsafe { std::slice::from_raw_parts_mut(arr_ptr.cast::<u32>(), count) };
+                rewrite_instance_descs(&mut raw, table, offsets, out_copies);
+                // SAFETY: `inst_ptr` has `byte_len` writable bytes; `raw` has `byte_len` readable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr().cast::<u8>(), inst_ptr, byte_len) };
+                l.hold(Box::new(array.clone()));
+                #[cfg(feature = "diagnostics")]
+                count_instances(&job.described, table, offsets);
+                // SAFETY: an open list; `_pool` stays in UNORDERED_ACCESS, `arr_buf` is in GENERIC_READ.
+                unsafe {
+                    l.list.ResourceBarrier(&[transition(
+                        &ready.copies._pool,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    l.list.CopyBufferRegion(&ready.copies._pool, array.at, &*arr_buf, arr_off, (count * 4) as u64);
+                    l.list.ResourceBarrier(&[transition(
+                        &ready.copies._pool,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+                tables.push((k, (inst_gpu, holds, ranges)));
+                continue;
+            }
+        }
         let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
         else {
             continue;
@@ -3123,13 +3253,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
-        unsafe {
+        let out_gpu = unsafe {
+            let out_gpu = out.GetGPUVirtualAddress();
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
             l.list.SetComputeRootUnorderedAccessView(
                 5,
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
@@ -3139,11 +3270,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // read it.
             l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
-        }
+            out_gpu
+        };
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, (out.clone(), holds, ranges)));
+        tables.push((k, (out_gpu, holds, ranges)));
         written.push(out);
     }
     if !written.is_empty() {
@@ -3205,21 +3337,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let updating = flags & 0x20 != 0;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            let use_lease = !job.top && crate::nsight::capturing();
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
-            // structure, [`Lease`]): into the mapped one's range where that is one and large
-            // enough (the console's rehydrate is in place too, at the same address), else into
-            // a new range, and the mapped one's goes back when the new one replaces it.
-            let placed = match &job.block {
-                Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+            // structure, [`Lease`]) — or any BLAS under Nsight Graphics: into the mapped
+            // one's range where that is one and large enough, else into a new range, and the
+            // mapped one's goes back when the new one replaces it.
+            let mapped_gpu = mapped.as_ref().map(|s| s.4);
+            let placed = match (&job.block, use_lease) {
+                (Some(block), false) => Some((block.clone(), job.dest, None)),
+                _ => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3234,11 +3363,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
+            let (new_flags, demoted) = demote_relocated_lease_update(use_lease, flags, mapped_gpu, gpu);
+            if demoted {
+                C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                flags = new_flags;
+            }
+            let instance_descs = instances.map_or(0, |t| t.0);
+            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let updating = flags & 0x20 != 0;
+            let compactable = flags & ALLOW_COMPACTION != 0;
             // In a reserved block the build writes only bytes its span was taken for at the call
             // ([`built`]): an update the structure there no longer takes is a full build here,
             // larger than the standing structure the span covers, and is refused as a structure
             // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            if !use_lease
+                && let Some((_, spanned)) = &job.span
+            {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
@@ -3250,11 +3390,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
+                // than the title gave it; when isolating BLASes under Nsight, fall back to our
+                // own scratch buffer rather than refusing the build)
                 Some((_, range)) if need > range => {
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
+                    if use_lease {
+                        scratch_at.push(Err(scratch_len));
+                        scratch_len += need.max(1).next_multiple_of(256);
+                    } else {
+                        C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                        gone(m, job.dest);
+                        continue;
+                    }
                 }
                 Some((at, _)) => scratch_at.push(Ok(at)),
                 None => {
@@ -5232,5 +5378,66 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn cpu_instance_rewrite_matches_gpu_shader_semantics() {
+        use super::{NONE, rewrite_instance_descs};
+
+        // Sorted (title_blas, host_blas) pairs with matching copy-pool offsets.
+        let table = [
+            0x1000_0000_u64,
+            0xAAAA_0000_1000_u64,
+            0x2000_0000_u64,
+            0xBBBB_0000_2000_u64,
+        ];
+        let offsets = [42_u32, 99_u32];
+
+        let mut raw = [
+            // 0: matched BLAS with Xbox-only high flag bits (0xC0) set in d[13]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF12_3456, 0xC500_0007, 0x2000_0000, 0],
+            // 1: unmatched BLAS -> mask byte cleared, BLAS nulled, copy = NONE
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF65_4321, 0xF100_0001, 0x1500_0000, 0],
+            // 2: null BLAS -> mask preserved, BLAS stays 0, copy = NONE
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAA00_0001, 0x8000_0002, 0, 0],
+        ];
+        let mut out_copies = [0_u32; 3];
+
+        rewrite_instance_descs(&mut raw, &table, &offsets, &mut out_copies);
+
+        // 0: matched
+        assert_eq!(raw[0][12], 0xFF12_3456);
+        assert_eq!(raw[0][13], 0x0500_0007);
+        assert_eq!(u64::from(raw[0][14]) | (u64::from(raw[0][15]) << 32), 0xBBBB_0000_2000);
+        assert_eq!(out_copies[0], 99);
+
+        // 1: unmatched -> top mask byte zeroed, BLAS address zeroed
+        assert_eq!(raw[1][12], 0x0065_4321);
+        assert_eq!(raw[1][13], 0x0100_0001);
+        assert_eq!((raw[1][14], raw[1][15]), (0, 0));
+        assert_eq!(out_copies[1], NONE);
+
+        // 2: null BLAS -> untouched mask, masked flags, copy = NONE
+        assert_eq!(raw[2][12], 0xAA00_0001);
+        assert_eq!(raw[2][13], 0x0000_0002);
+        assert_eq!((raw[2][14], raw[2][15]), (0, 0));
+        assert_eq!(out_copies[2], NONE);
+    }
+
+    #[test]
+    fn relocated_lease_update_demotion_is_gated_on_use_lease() {
+        use super::demote_relocated_lease_update;
+
+        // Normal runs (`use_lease == false`) never alter flags even if addresses differ.
+        assert_eq!(demote_relocated_lease_update(false, 0x21, Some(0x1000), 0x2000), (0x21, false));
+        assert_eq!(demote_relocated_lease_update(false, 0x21, None, 0x2000), (0x21, false));
+
+        // Under Nsight BLAS isolation (`use_lease == true`), a relocated update demotes to full build.
+        assert_eq!(demote_relocated_lease_update(true, 0x21, Some(0x1000), 0x2000), (0x01, true));
+        assert_eq!(demote_relocated_lease_update(true, 0x21, None, 0x2000), (0x01, true));
+
+        // Same-address lease update or non-update build stays untouched.
+        assert_eq!(demote_relocated_lease_update(true, 0x21, Some(0x2000), 0x2000), (0x21, false));
+        assert_eq!(demote_relocated_lease_update(true, 0x01, Some(0x1000), 0x2000), (0x01, false));
     }
 }
